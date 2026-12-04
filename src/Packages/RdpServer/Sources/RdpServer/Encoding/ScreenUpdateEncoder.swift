@@ -3,7 +3,7 @@ import RdpProtocol
 
 /// Turns screen frames into fast-path bitmap update PDUs, sending only tiles that changed since the previous frame.
 public final class ScreenUpdateEncoder: FrameEncoding {
-    public static let tileSize = 64
+    public static let tileSize = TileGrid.tileSize
 
     private let supportsScreenCopy: Bool
     public let bitsPerPixel: Int
@@ -12,6 +12,7 @@ public final class ScreenUpdateEncoder: FrameEncoding {
     /// Whether compressed data must start with TS_CD_HEADER (clients without NO_BITMAP_COMPRESSION_HDR support).
     public let includesCompressionHeader: Bool
     public private(set) var lastFrame: ScreenFrame?
+    private let detector = TileChangeDetector()
     var usesFrameAcknowledgements: Bool { false }
 
     func refinement() -> [[UInt8]]? { nil }
@@ -45,30 +46,38 @@ public final class ScreenUpdateEncoder: FrameEncoding {
         }
         let tile = Self.tileSize
         frame.pixels.withUnsafeBytes { current in
-            func encodeRows(_ rows: Range<Int>) {
+            func append(_ bounds: Bounds) {
+                let rectangle = makeRectangle(current, frame: frame, left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height)
+                let length = BitmapRectangle.headerLength + rectangle.data.count
+                // Reserve 10 bytes for fast-path, update and bitmap headers.
+                if rectangleBytes + length + 10 > 16384 { flush() }
+                rectangles.append(rectangle)
+                rectangleBytes += length
+            }
+            // Bands above and below a scrolled area start at arbitrary rows, so they are not grid aligned.
+            func encodeRows(_ rows: Range<Int>, comparedTo previous: ScreenFrame) {
                 for top in stride(from: rows.lowerBound, to: rows.upperBound, by: tile) {
                     for left in stride(from: 0, to: frame.width, by: tile) {
-                        let width = min(tile, frame.width - left)
-                        let height = min(tile, rows.upperBound - top)
-                        var bounds = (x: left, y: top, width: width, height: height)
-                        if !isFull, let previous {
-                            guard let changed = Self.changedBounds(current, previous, stride: frame.bytesPerRow, tile: bounds) else { continue }
-                            bounds = changed
-                        }
-                        let rectangle = makeRectangle(current, frame: frame, left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height)
-                        let length = BitmapRectangle.headerLength + rectangle.data.count
-                        // Reserve 10 bytes for fast-path, update and bitmap headers.
-                        if rectangleBytes + length + 10 > 16384 { flush() }
-                        rectangles.append(rectangle)
-                        rectangleBytes += length
+                        let bounds = (x: left, y: top, width: min(tile, frame.width - left), height: min(tile, rows.upperBound - top))
+                        if let changed = Self.changedBounds(current, previous, stride: frame.bytesPerRow, tile: bounds) { append(changed) }
                     }
                 }
             }
-            if let scroll {
-                encodeRows(0..<scroll.top)
-                encodeRows(scroll.bottom..<frame.height)
-            } else {
-                encodeRows(0..<frame.height)
+            if let scroll, let previous {
+                encodeRows(0..<scroll.top, comparedTo: previous)
+                encodeRows(scroll.bottom..<frame.height, comparedTo: previous)
+                return
+            }
+            let grid = detector.grid(for: frame.size)
+            let tiles = isFull ? grid.allTiles : detector.changedTiles(frame, comparedTo: previous!)
+            for index in tiles.sorted() {
+                let tile = grid.frame(ofTile: index)
+                var bounds = (x: tile.left, y: tile.top, width: tile.width, height: tile.height)
+                if !isFull, let previous {
+                    guard let changed = Self.changedBounds(current, previous, stride: frame.bytesPerRow, tile: bounds) else { continue }
+                    bounds = changed
+                }
+                append(bounds)
             }
         }
         flush()

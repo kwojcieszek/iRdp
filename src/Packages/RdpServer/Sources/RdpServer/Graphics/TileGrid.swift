@@ -1,4 +1,7 @@
-/// Divides a desktop into 64×64 tiles and turns sets of tiles into rectangles.
+import Darwin
+
+/// Splits a desktop into 64×64 pixel tiles, numbered row by row. The last column and row are narrower
+/// when the size is not a multiple of 64 (1280×720: 20×12 tiles, 1920×1080: 30×17 tiles).
 struct TileGrid: Equatable {
     static let tileSize = 64
 
@@ -12,7 +15,9 @@ struct TileGrid: Equatable {
         rows = (size.height + Self.tileSize - 1) / Self.tileSize
     }
 
-    var allTiles: Set<Int> { Set(0..<(columns * rows)) }
+    var tileCount: Int { columns * rows }
+
+    var allTiles: Set<Int> { Set(0..<tileCount) }
 
     /// Pixel rectangle of a tile, clipped to the desktop: (left, top, width, height).
     func frame(ofTile index: Int) -> (left: Int, top: Int, width: Int, height: Int) {
@@ -21,11 +26,28 @@ struct TileGrid: Equatable {
         return (left, top, min(Self.tileSize, size.width - left), min(Self.tileSize, size.height - top))
     }
 
-    /// Tiles whose pixels differ between two frames of this size.
-    func changedTiles(_ frame: ScreenFrame, comparedTo previous: ScreenFrame, stoppingAfter limit: Int = .max) -> Set<Int> {
+    /// Tiles touched by any of the regions (clipped to the desktop).
+    func tiles(intersecting regions: [ScreenRegion]) -> Set<Int> {
+        var result = Set<Int>()
+        for region in regions {
+            let left = max(0, region.x), top = max(0, region.y)
+            let right = min(size.width, region.x + region.width), bottom = min(size.height, region.y + region.height)
+            guard right > left, bottom > top else { continue }
+            for row in (top / Self.tileSize)...((bottom - 1) / Self.tileSize) {
+                for column in (left / Self.tileSize)...((right - 1) / Self.tileSize) {
+                    result.insert(row * columns + column)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Tiles whose pixels differ between two frames of this size. With `candidates`, only those tiles are compared.
+    func changedTiles(_ frame: ScreenFrame, comparedTo previous: ScreenFrame, candidates: Set<Int>? = nil, stoppingAfter limit: Int = .max) -> Set<Int> {
         var changed = Set<Int>()
         frame.pixels.withUnsafeBytes { current in
-            for index in 0..<(columns * rows) {
+            let indices = candidates.map { $0.sorted() } ?? Array(0..<tileCount)
+            for index in indices where index < tileCount {
                 let tile = self.frame(ofTile: index)
                 if ScreenUpdateEncoder.tileChanged(current, previous, frame: frame, left: tile.left, top: tile.top, width: tile.width, height: tile.height) {
                     changed.insert(index)

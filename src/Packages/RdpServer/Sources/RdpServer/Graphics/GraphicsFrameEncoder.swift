@@ -17,7 +17,7 @@ final class GraphicsFrameEncoder: FrameEncoding {
     private(set) var codec: GraphicsPipelineCodec
     private let wrap: ([UInt8]) -> [[UInt8]]
     private(set) var quality: StreamingQuality
-    private let grid: TileGrid
+    private let detector = TileChangeDetector()
     private var needsVideoKeyFrame = false
     private var h264: VideoToolboxH264Encoder?
     private var nextFrameId: UInt32 = 1
@@ -35,7 +35,6 @@ final class GraphicsFrameEncoder: FrameEncoding {
         self.codec = codec
         self.wrap = wrap
         self.quality = quality
-        grid = TileGrid(size: desktopSize)
         encodedSize = DesktopSize(width: (desktopSize.width + 15) & ~15, height: (desktopSize.height + 15) & ~15)
     }
 
@@ -63,7 +62,7 @@ final class GraphicsFrameEncoder: FrameEncoding {
                 // Keep the video decoder reference chain intact. Small edits can be painted losslessly
                 // between video frames, and the next AVC update covers the entire desktop.
                 let limit = 5
-                let tiles = grid.changedTiles(frame, comparedTo: previous, stoppingAfter: limit)
+                let tiles = detector.changedTiles(frame, comparedTo: previous, stoppingAfter: limit)
                 guard !tiles.isEmpty else { return [] }
                 if tiles.count < limit {
                     videoRefinementsLeft = 0
@@ -83,7 +82,7 @@ final class GraphicsFrameEncoder: FrameEncoding {
                 return encode(frame, forceFullUpdate: true)
             }
         case .planar:
-            let tiles = isFull ? grid.allTiles : grid.changedTiles(frame, comparedTo: previous!)
+            let tiles = isFull ? detector.grid(for: frame.size).allTiles : detector.changedTiles(frame, comparedTo: previous!)
             guard !tiles.isEmpty else { return [] }
             // A desktop update has one presentation boundary and one acknowledgement. Transport
             // batches contain whole graphics PDUs and can be decoded as they arrive.
@@ -146,10 +145,11 @@ final class GraphicsFrameEncoder: FrameEncoding {
     /// Lossless planar tiles (top-down rows, as the graphics pipeline expects).
     private func encodePlanar(_ frame: ScreenFrame, tiles: Set<Int>, comparedTo previous: ScreenFrame? = nil) -> [UInt8] {
         var output: [UInt8] = []
+        let grid = detector.grid(for: frame.size)
         frame.pixels.withUnsafeBytes { current in
             for index in tiles.sorted() {
                 let tile = grid.frame(ofTile: index)
-                guard tile.width > 0, tile.height > 0, tile.left + tile.width <= frame.width, tile.top + tile.height <= frame.height else { continue }
+                guard tile.width > 0, tile.height > 0, tile.left + tile.width <= desktopSize.width, tile.top + tile.height <= desktopSize.height else { continue }
                 var bounds = (x: tile.left, y: tile.top, width: tile.width, height: tile.height)
                 if let previous {
                     guard let changed = ScreenUpdateEncoder.changedBounds(current, previous, stride: frame.bytesPerRow, tile: bounds) else { continue }

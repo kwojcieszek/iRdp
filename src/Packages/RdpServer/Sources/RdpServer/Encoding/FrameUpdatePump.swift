@@ -37,14 +37,18 @@ final class FrameUpdatePump: @unchecked Sendable {
     func submit(_ frame: ScreenFrame) {
         let needsDelivery = submissionLock.withLock {
             let wasEmpty = latestSubmission == nil
-            latestSubmission = frame
+            // A replaced frame is never encoded; its dirty regions must stay with the newer one.
+            latestSubmission = latestSubmission.map { frame.coalescing($0) } ?? frame
             return wasEmpty
         }
         guard needsDelivery else { return }
         queue.async {
-            self.pendingFrame = self.submissionLock.withLock {
+            let submitted = self.submissionLock.withLock {
                 defer { self.latestSubmission = nil }
                 return self.latestSubmission
+            }
+            if let submitted {
+                self.pendingFrame = self.pendingFrame.map { submitted.coalescing($0) } ?? submitted
             }
             self.refinementGeneration += 1
             self.processIfIdle()
